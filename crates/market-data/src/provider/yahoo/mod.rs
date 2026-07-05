@@ -364,6 +364,225 @@ impl YahooProvider {
         Ok(result)
     }
 
+    /// Fetch daily OHLC bars via the v8 chart API.
+    ///
+    /// Unlike `yahoo_finance_api::YResponse::quotes()`, this path keeps sessions
+    /// where Yahoo returns a timestamp and partial OHLC but `close` is null
+    /// (common for same-day / Sun-Thu exchange bars such as Tadawul `.SR`).
+    async fn fetch_historical_quotes_via_chart(
+        &self,
+        symbol: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        currency: String,
+    ) -> Result<Vec<Quote>, MarketDataError> {
+        let encoded = urlencoding::encode(symbol);
+        let url = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{}?symbol={}&period1={}&period2={}&interval=1d&events=div|split|capitalGains",
+            encoded,
+            encoded,
+            start.timestamp(),
+            end.timestamp(),
+        );
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(&url)
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::USER_AGENT,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            )
+            .send()
+            .await
+            .map_err(|e| MarketDataError::ProviderError {
+                provider: "YAHOO".to_string(),
+                message: format!("Failed to fetch chart quotes: {}", e),
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(MarketDataError::ProviderError {
+                provider: "YAHOO".to_string(),
+                message: format!("Yahoo chart quotes returned {}", resp.status()),
+            });
+        }
+
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| MarketDataError::ProviderError {
+                provider: "YAHOO".to_string(),
+                message: format!("Failed to read chart quotes response: {}", e),
+            })?;
+
+        Self::parse_chart_quotes_payload(&text, symbol, &currency)
+    }
+
+    fn chart_price_to_decimal(value: Option<f64>) -> Option<Decimal> {
+        value.and_then(Decimal::from_f64_retain)
+    }
+
+    /// Resolve a usable close from partial Yahoo OHLC (close may be null mid-session).
+    fn chart_bar_close_price(
+        open: Option<f64>,
+        high: Option<f64>,
+        low: Option<f64>,
+        close: Option<f64>,
+        adjclose: Option<f64>,
+    ) -> Option<Decimal> {
+        for candidate in [close, adjclose, open, high, low] {
+            if let Some(price) = Self::chart_price_to_decimal(candidate) {
+                return Some(price);
+            }
+        }
+        None
+    }
+
+    fn parse_chart_quotes_payload(
+        payload: &str,
+        symbol: &str,
+        currency: &str,
+    ) -> Result<Vec<Quote>, MarketDataError> {
+        #[derive(Deserialize)]
+        struct ChartQuoteBar {
+            open: Option<Vec<Option<f64>>>,
+            high: Option<Vec<Option<f64>>>,
+            low: Option<Vec<Option<f64>>>,
+            close: Option<Vec<Option<f64>>>,
+            volume: Option<Vec<Option<u64>>>,
+        }
+        #[derive(Deserialize)]
+        struct ChartAdjClose {
+            adjclose: Option<Vec<Option<f64>>>,
+        }
+        #[derive(Deserialize)]
+        struct ChartIndicators {
+            quote: Vec<ChartQuoteBar>,
+            adjclose: Option<Vec<ChartAdjClose>>,
+        }
+        #[derive(Deserialize)]
+        struct ChartResult {
+            timestamp: Option<Vec<i64>>,
+            indicators: ChartIndicators,
+        }
+        #[derive(Deserialize)]
+        struct ChartError {
+            code: String,
+            description: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Chart {
+            result: Option<Vec<ChartResult>>,
+            error: Option<ChartError>,
+        }
+        #[derive(Deserialize)]
+        struct Root {
+            chart: Option<Chart>,
+        }
+
+        let parsed: Root =
+            serde_json::from_str(payload).map_err(|e| MarketDataError::ProviderError {
+                provider: "YAHOO".to_string(),
+                message: format!("Failed to parse chart quotes: {}", e),
+            })?;
+
+        if let Some(chart_error) = parsed.chart.as_ref().and_then(|c| c.error.as_ref()) {
+            let code = chart_error.code.to_ascii_lowercase();
+            let description = chart_error.description.as_deref().unwrap_or("");
+
+            if description.contains("Data doesn't exist for startDate") {
+                return Err(MarketDataError::NoDataForRange);
+            }
+
+            if code.contains("not found") || code.contains("no data") {
+                return Err(MarketDataError::SymbolNotFound(symbol.to_string()));
+            }
+
+            return Err(MarketDataError::ProviderError {
+                provider: "YAHOO".to_string(),
+                message: format!("chart error {}: {}", chart_error.code, description),
+            });
+        }
+
+        let block = parsed
+            .chart
+            .and_then(|c| c.result)
+            .and_then(|r| r.into_iter().next())
+            .ok_or(MarketDataError::NoDataForRange)?;
+
+        let timestamps = block.timestamp.unwrap_or_default();
+        let quote_bar = block
+            .indicators
+            .quote
+            .into_iter()
+            .next()
+            .ok_or(MarketDataError::NoDataForRange)?;
+        let adjclose_series = block
+            .indicators
+            .adjclose
+            .and_then(|v| v.into_iter().next())
+            .and_then(|a| a.adjclose);
+
+        let mut quotes = Vec::new();
+        for (i, timestamp) in timestamps.into_iter().enumerate() {
+            let ts: DateTime<Utc> = Utc.timestamp_opt(timestamp, 0).single().ok_or_else(|| {
+                MarketDataError::ValidationFailed {
+                    message: format!("Invalid chart timestamp: {}", timestamp),
+                }
+            })?;
+
+            let at = |values: &Option<Vec<Option<f64>>>| {
+                values
+                    .as_ref()
+                    .and_then(|series| series.get(i))
+                    .and_then(|v| *v)
+            };
+            let volume = quote_bar
+                .volume
+                .as_ref()
+                .and_then(|series| series.get(i))
+                .and_then(|v| *v)
+                .unwrap_or(0);
+            let adjclose = adjclose_series
+                .as_ref()
+                .and_then(|series| series.get(i))
+                .and_then(|v| *v);
+
+            let open = at(&quote_bar.open);
+            let high = at(&quote_bar.high);
+            let low = at(&quote_bar.low);
+            let close = at(&quote_bar.close);
+
+            let resolved_close = Self::chart_bar_close_price(open, high, low, close, adjclose)
+                .ok_or_else(|| MarketDataError::ValidationFailed {
+                    message: format!(
+                        "No usable price for {} at {}",
+                        symbol,
+                        ts.format("%Y-%m-%d")
+                    ),
+                })?;
+
+            let to_decimal = |value: Option<f64>| Self::chart_price_to_decimal(value);
+
+            quotes.push(Quote {
+                timestamp: ts,
+                open: to_decimal(open).or(Some(resolved_close)),
+                high: to_decimal(high).or(Some(resolved_close)),
+                low: to_decimal(low).or(Some(resolved_close)),
+                close: resolved_close,
+                volume: Some(Decimal::from(volume)),
+                currency: currency.to_string(),
+                source: "YAHOO".to_string(),
+            });
+        }
+
+        if quotes.is_empty() {
+            return Err(MarketDataError::NoDataForRange);
+        }
+
+        Ok(quotes)
+    }
+
     // ========================================================================
     // Quote Fetching
     // ========================================================================
@@ -975,6 +1194,32 @@ impl MarketDataProvider for YahooProvider {
             return Ok(vec![]);
         }
 
+        let currency = self.get_currency(context);
+
+        match self
+            .fetch_historical_quotes_via_chart(&symbol, start, end, currency.clone())
+            .await
+        {
+            Ok(quotes) if !quotes.is_empty() => return Ok(quotes),
+            Ok(_) => {
+                debug!(
+                    "Chart quote fetch returned no bars for {} ({} to {})",
+                    symbol,
+                    start.format("%Y-%m-%d"),
+                    end.format("%Y-%m-%d")
+                );
+            }
+            Err(e) => {
+                debug!(
+                    "Chart quote fetch failed for {} ({} to {}): {:?}; falling back to connector",
+                    symbol,
+                    start.format("%Y-%m-%d"),
+                    end.format("%Y-%m-%d"),
+                    e
+                );
+            }
+        }
+
         let start_time = Self::chrono_to_offset_datetime(start);
         let end_time = Self::chrono_to_offset_datetime(end);
 
@@ -989,7 +1234,7 @@ impl MarketDataProvider for YahooProvider {
             .metadata()
             .ok()
             .and_then(|m| m.currency)
-            .unwrap_or_else(|| self.get_currency(context));
+            .unwrap_or(currency);
 
         match response.quotes() {
             Ok(yahoo_quotes) => {
@@ -1670,5 +1915,32 @@ mod tests {
             let json = r#"{"chart":{"result":[{"events":null}],"error":null}}"#;
             assert!(classify(json).is_ok());
         }
+    }
+
+    #[test]
+    fn parse_chart_quotes_uses_open_when_close_missing() {
+        let payload = r#"{
+            "chart": {
+                "result": [{
+                    "timestamp": [1783123200],
+                    "indicators": {
+                        "quote": [{
+                            "open": [26.1],
+                            "high": [26.1],
+                            "low": [25.98],
+                            "close": [null],
+                            "volume": [1000]
+                        }],
+                        "adjclose": [{"adjclose": [null]}]
+                    }
+                }],
+                "error": null
+            }
+        }"#;
+
+        let quotes = YahooProvider::parse_chart_quotes_payload(payload, "2222.SR", "SAR").unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].close, Decimal::from_f64_retain(26.1).unwrap());
+        assert_eq!(quotes[0].source, "YAHOO");
     }
 }
